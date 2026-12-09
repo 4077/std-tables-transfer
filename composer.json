@@ -2,6 +2,7 @@
     "name": "fed/std-tables-transfer",
     "type": "ewma-module",
     "description": "database tables transporter",
+    "version": "0.2.1",
     "authors": [
         {
             "name": "fed",
