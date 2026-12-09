@@ -2,7 +2,7 @@
     "name": "fed/std-tables-transfer",
     "type": "ewma-module",
     "description": "database tables transporter",
-    "version": "0.2.1",
+    "version": "0.3.0",
     "authors": [
         {
             "name": "fed",
@@ -11,6 +11,10 @@
     ],
     "minimum-stability": "stable",
     "require": {
-        "fed/ewma-module-installer-plugin": "~0.0.1"
+        "php": ">=8.5",
+        "fed/ewma-apps": "*",
+        "fed/ewma-module-installer-plugin": "~0.0.1",
+        "fed/ewma-remote-call": "*",
+        "fed/std": "*"
     }
 }

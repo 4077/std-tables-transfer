@@ -2,133 +2,345 @@
 
 class Main extends \Controller
 {
-    private $sourceEnv;
+    private $sourceEnvName;
 
-    private $targetEnv;
+    private $targetEnvName;
+
+    private $sourceEnvFullName;
+
+    private $targetEnvFullName;
+
+    private $sourceEnvConfig;
+
+    private $targetEnvConfig;
+
+    private $log;
 
     public function __create()
     {
+        $this->log = \std\log('std/tables_transfer');
+
         if ($direction = $this->data('direction')) {
             if ($envs = $this->parseDirection($direction)) {
-                list($sourceEnv, $targetEnv) = $envs;
-
-                $this->sourceEnv = $sourceEnv;
-                $this->targetEnv = $targetEnv;
+                [$this->sourceEnvName, $this->targetEnvName] = $envs;
             }
         } else {
-            $sourceEnvName = $this->data('source'); // todo [app:]env
-            $targetEnvName = $this->data('target'); // todo [app:]env
+            $this->sourceEnvName = trim((string)$this->data('source'));
+            $this->targetEnvName = trim((string)$this->data('target'));
+        }
 
-            if ($sourceEnv = \ewma\apps\models\Env::where('app_id', 0)->where('name', $sourceEnvName)->first()) {
-                $this->sourceEnv = $sourceEnv;
-            }
+        $errors = [];
 
-            if ($targetEnv = \ewma\apps\models\Env::where('app_id', 0)->where('name', $targetEnvName)->first()) {
-                $this->targetEnv = $targetEnv;
+        if (!$this->sourceEnvName) {
+            $errors[] = 'source not defined';
+        } else {
+            $this->sourceEnvFullName = app()->getEnvFullName($this->sourceEnvName);
+            $this->sourceEnvConfig = app()->getEnvConfig($this->sourceEnvName);
+        }
+
+        if (!$this->targetEnvName) {
+            $errors[] = 'target not defined';
+        } else {
+            $this->targetEnvFullName = app()->getEnvFullName($this->targetEnvName);
+            $this->targetEnvConfig = app()->getEnvConfig($this->targetEnvName);
+        }
+
+        if (!$errors) {
+            if ($this->sourceEnvFullName == $this->targetEnvFullName) {
+                $errors[] = 'source and target are same';
             }
         }
 
-        if (null === $this->sourceEnv) {
-            $this->lock('not defined source');
-        }
+        if ($errors) {
+            $errorLines = [];
 
-        if (null === $this->targetEnv) {
-            $this->lock('not defined target');
+            foreach ($errors as $n => $error) {
+                $errorLines[] = ($n > 0 ? str_repeat(' ', 32) : '') . $error;
+            }
+
+            $this->log->row('\1;error:\; ' . implode("\n", $errorLines) . '\239;');
+
+            $this->lock($error);
         }
     }
 
     private function parseDirection($direction)
     {
-        $exploded = explode('2', $direction);
+        $direction = preg_replace('/\s+/', ' ', trim($direction));
+
+        $exploded = explode(' ', $direction);
 
         if (count($exploded) == 2) {
-            $sourceEnvShortName = $exploded[0];
-            $targetEnvShortName = $exploded[1];
-
-            $sourceEnv = \ewma\apps\models\Env::where('app_id', 0)->where('short_name', $sourceEnvShortName)->first();
-            $targetEnv = \ewma\apps\models\Env::where('app_id', 0)->where('short_name', $targetEnvShortName)->first();
-
-            if ($sourceEnv && $targetEnv) {
-                return [$sourceEnv, $targetEnv];
-            }
+            return $exploded;
         }
     }
 
     public function run()
     {
-        start_time($this->_nodeId());
+        $startCarbon = \Carbon\Carbon::now();
 
-        $sourceEnv = $this->sourceEnv;
-        $targetEnv = $this->targetEnv;
+        $sourceEnvFullName = $this->sourceEnvFullName;
+        $targetEnvFullName = $this->targetEnvFullName;
+
+        $currentEnvFullName = app()->getEnvFullName();
 
         $tables = l2a($this->data('tables'));
         diff($tables, '');
 
-        $sourceRemote = remote($sourceEnv->name);
-        $targetRemote = remote($targetEnv->name);
+        if (count($tables)) {
+            $this->log->sep(2);
+            $this->log->row('\39;' . $sourceEnvFullName . ' \197;' . $targetEnvFullName . '\;');
 
-        if ($sourceRemote && $targetRemote && count($tables)) {
-            $this->log($sourceEnv->name . ' -> ' . $targetEnv->name . ': ' . a2l($tables));
+            //
+            // SOURCE
+            //
 
-            $exportCommand = $this->getExportCommand($sourceRemote, $this->data('source_database') ?: 'default');
-            $importCommand = $this->getImportCommand($targetRemote, $this->data('target_database') ?: 'default');
+            $sourceSsh = $this->getSsh($this->sourceEnvConfig);
 
-            $currentEnv = \ewma\apps\models\Env::where('app_id', 0)->where('name', $this->_env())->first();
-            $currentServer = $currentEnv->server;
+            $sourceIsRemote = $sourceEnvFullName != $currentEnvFullName;
+            $sourceOnDocker = ap($this->sourceEnvConfig, 'docker/use');
 
-            $sourceServer = $sourceEnv->server;
-            $targetServer = $targetEnv->server;
+            $sourceInternalRoot = $this->getRoot($this->sourceEnvConfig);
+            $sourceHostRoot = ap($this->sourceEnvConfig, 'app/root');
 
-            $errors = [];
+            // mdir
 
-            if ($sourceServer != $currentServer) {
-                if ($sshConnection = ewmas()->getSshConnectionString($sourceServer)) {
-                    $exportCommand = 'ssh ' . $sshConnection . ' ' . $exportCommand;
+            if ($sourceIsRemote) {
+                if ($sourceOnDocker) {
+                    $root = $sourceInternalRoot;
                 } else {
-                    $errors[] = 'has not ssh connection to source server';
+                    $root = $sourceHostRoot;
                 }
+
+                $sourceMdirCommand = 'mkdir -p /' . path($root, path_slice($this->getFilePath(), 0, -1));
+
+                $sourceMdirCommand = $this->wrapDocker($this->sourceEnvConfig, $sourceMdirCommand);
+                $sourceMdirCommand = $this->wrapSsh($sourceSsh, $sourceMdirCommand);
+
+            } else {
+                $sourceMdirCommand = 'mkdir -p /' . path($sourceInternalRoot, path_slice($this->getFilePath(), 0, -1));
             }
 
-            if ($targetServer != $currentServer) {
-                if ($sshConnection = ewmas()->getSshConnectionString($targetServer)) {
-                    $importCommand = 'ssh ' . $sshConnection . ' ' . $importCommand;
+            // dump
+
+            $sourceDbConfig = ap($this->sourceEnvConfig, 'mysql/connections/' . ($this->data('source_database') ?: 'default'));
+
+            $sourceDumpCommand = 'mysqldump --single-transaction --skip-lock-tables'
+                . ' -h ' . $sourceDbConfig['host']
+                . ' -u ' . $sourceDbConfig['user']
+                . ' -p' . $sourceDbConfig['pass']
+                . ' ' . $sourceDbConfig['name']
+                . ' ' . implode(' ', $tables);
+
+            if ($sourceIsRemote) {
+                $sourceDumpCommand .= ' > /' . path($sourceHostRoot, $this->getFilePath());
+
+                $sourceDumpCommand = $this->wrapDocker($this->sourceEnvConfig, $sourceDumpCommand);
+                $sourceDumpCommand = $this->wrapSsh($sourceSsh, $sourceDumpCommand);
+            } else {
+                if ($sourceOnDocker) {
+                    $root = $sourceInternalRoot;
                 } else {
-                    $errors[] = 'has not ssh connection to target server';
+                    $root = $sourceHostRoot;
                 }
+
+                /*
+                 * добавил tail +2 из-за ошибки ERROR at line 1: Unknown command "-"
+                 * https://habr.com/ru/articles/824490/
+                 */
+                $sourceDumpCommand .= ' | tail +2 > /' . path($root, $this->getFilePath());
             }
 
-            $result = [];
+            // delete dump file
 
-            if (!$errors) {
-                $command = $exportCommand . ' | ' . $importCommand;
-
-                if ($command) {
-                    exec($command, $result);
+            if ($sourceIsRemote) {
+                if ($sourceOnDocker) {
+                    $root = $sourceInternalRoot;
+                } else {
+                    $root = $sourceHostRoot;
                 }
+
+                $sourceRmDumpFileCommand = 'rm /' . path($root, $this->getFilePath());
+
+                $sourceRmDumpFileCommand = $this->wrapDocker($this->sourceEnvConfig, $sourceRmDumpFileCommand);
+                $sourceRmDumpFileCommand = $this->wrapSsh($sourceSsh, $sourceRmDumpFileCommand);
+
+            } else {
+                $sourceRmDumpFileCommand = 'rm /' . path($root, $this->getFilePath());
             }
+
+            //
+            // TARGET
+            //
+
+            $targetSsh = $this->getSsh($this->targetEnvConfig);
+
+            $targetIsRemote = $targetEnvFullName != $currentEnvFullName;
+            $targetOnDocker = ap($this->targetEnvConfig, 'docker/use');
+
+            $targetInternalRoot = $this->getRoot($this->targetEnvConfig);
+            $targetHostRoot = ap($this->targetEnvConfig, 'app/root');
+
+            // mdir
+
+            if ($targetIsRemote) {
+                if ($targetOnDocker) {
+                    $root = $targetInternalRoot;
+                } else {
+                    $root = $targetHostRoot;
+                }
+
+                $targetMdirCommand = 'mkdir -p /' . path($root, path_slice($this->getFilePath(), 0, -1));
+
+                $targetMdirCommand = $this->wrapDocker($this->targetEnvConfig, $targetMdirCommand);
+                $targetMdirCommand = $this->wrapSsh($targetSsh, $targetMdirCommand);
+
+            } else {
+                $targetMdirCommand = 'mkdir -p /' . path($targetInternalRoot, path_slice($this->getFilePath(), 0, -1));
+            }
+
+            // import
+
+            $targetDbConfig = ap($this->targetEnvConfig, 'mysql/connections/' . ($this->data('target_database') ?: 'default'));
+
+            $targetImportCommand = 'mysql'
+                . ' -h ' . $targetDbConfig['host']
+                . ' -u ' . $targetDbConfig['user']
+                . ' -p' . $targetDbConfig['pass']
+                . ' ' . $targetDbConfig['name'];
+
+            if ($targetIsRemote) {
+                $targetImportCommand .= ' < /' . path($targetHostRoot, $this->getFilePath());
+
+                $targetImportCommand = $this->wrapDocker($this->targetEnvConfig, $targetImportCommand);
+                $targetImportCommand = $this->wrapSsh($targetSsh, $targetImportCommand);
+            } else {
+                if ($targetOnDocker) {
+                    $root = $targetInternalRoot;
+                } else {
+                    $root = $targetHostRoot;
+                }
+
+                $targetImportCommand .= ' < /' . path($root, $this->getFilePath());
+            }
+
+            // delete dump file
+
+            if ($targetIsRemote) {
+                if ($targetOnDocker) {
+                    $root = $targetInternalRoot;
+                } else {
+                    $root = $targetHostRoot;
+                }
+
+                $targetRmDumpFileCommand = 'rm /' . path($root, $this->getFilePath());
+
+                $targetRmDumpFileCommand = $this->wrapDocker($this->targetEnvConfig, $targetRmDumpFileCommand);
+                $targetRmDumpFileCommand = $this->wrapSsh($targetSsh, $targetRmDumpFileCommand);
+
+            } else {
+                $targetRmDumpFileCommand = 'rm /' . path($root, $this->getFilePath());
+            }
+
+            //
+            //
+            //
+
+            exec($sourceMdirCommand);
+            $this->log->row($sourceMdirCommand);
+
+            exec($sourceDumpCommand);
+            $this->log->row($sourceDumpCommand);
+
+            exec($targetMdirCommand);
+            $this->log->row($targetMdirCommand);
+
+            $this->c('\std\filesTransfer~:run', [
+                'source' => $sourceEnvFullName,
+                'target' => $targetEnvFullName,
+                'paths'  => [$this->getFilePath()],
+            ]);
+
+            exec($targetImportCommand);
+            $this->log->row($targetImportCommand);
+
+            exec($sourceRmDumpFileCommand);
+            $this->log->row($sourceRmDumpFileCommand);
+
+            exec($targetRmDumpFileCommand);
+            $this->log->row($targetRmDumpFileCommand);
+
+            //
+            //
+            //
+
+            $endCarbon = \Carbon\Carbon::now();
 
             return [
-                'errors'   => $errors,
-                'source'   => $sourceEnv,
-                'target'   => $targetEnv,
-                'command'  => $command,
-                'duration' => end_time($this->_nodeId(), true),
-                'result'   => $result
+                'source'         => $sourceEnvFullName,
+                'target'         => $targetEnvFullName,
+                'tables'         => $tables,
+                'duration'       => abs($endCarbon->copy()->diffInSeconds($startCarbon)) . ' s',
+                'start_datetime' => $startCarbon->format('d.m.Y H:i:s'),
+                'end_datetime'   => $endCarbon->format('d.m.Y H:i:s'),
             ];
         }
     }
 
-    private function getExportCommand(\ewma\remoteCall\Remote $remote, $database)
+    private function logCommand($label, $command)
     {
-        $dbConfig = $remote->call('/ -:_appConfig:databases/' . $database);
-
-        return 'mysqldump -u ' . $dbConfig['user'] . ' -p' . $dbConfig['pass'] . ' ' . $dbConfig['name'] . ' ' . implode(' ', l2a($this->data('tables')));
+        $this->log->row('\51,26; ' . $label . ' \; ' . $command);
     }
 
-    private function getImportCommand(\ewma\remoteCall\Remote $remote, $database)
+    private function wrapDocker($config, $command)
     {
-        $dbConfig = $remote->call('/ -:_appConfig:databases/' . $database);
+        if (ap($config, 'docker/use')) {
+            $command = 'docker exec -i ' . ap($config, 'app/name') . '_php ' . $command;
+        }
 
-        return 'mysql -u ' . $dbConfig['user'] . ' -p' . $dbConfig['pass'] . ' ' . $dbConfig['name'];
+        return $command;
+    }
+
+    private function wrapSsh($sshConnectionString, $command)
+    {
+        return 'ssh ' . $sshConnectionString . ' \'' . $command . '\'';
+    }
+
+    private function getFilePath()
+    {
+        return 'tmp/' . $this->_nodeId() . '/' . ($this->data('source_database') ?: 'default') . '/' . jmd5($this->data('tables')) . '.sql';
+    }
+
+    private function getAppRoot(\ewma\remoteCall\Remote $remote, $asRemote = false)
+    {
+        return $remote->call('\std\tablesTransfer~remote:getAppRoot:' . $asRemote);
+    }
+
+    private function getSsh($config)
+    {
+        return ap($config, 'env/user') . '@' . ap($config, 'env/host');
+    }
+
+    private function getRoot($config)
+    {
+        if (ap($config, 'docker/use')) {
+            return ap($config, 'docker/services/php/root');
+        } else {
+            return ap($config, 'app/root');
+        }
+    }
+
+    private function st($name)
+    {
+        start_time($name);
+    }
+
+    private function et($name, $tail = '')
+    {
+        $endTime = \ewma\Data\Formats\Numeric::parseDecimal(end_time($name, true), 2);
+
+        $this->log->row($name . ' [' . $endTime . ' ms] ' . $tail);
+
+        return $endTime;
     }
 }
