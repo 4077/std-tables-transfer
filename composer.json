@@ -2,6 +2,7 @@
     "name": "fed/std-tables-transfer",
     "type": "ewma-module",
     "description": "database tables transporter",
+    "license": "MIT",
     "version": "0.3.0",
     "authors": [
         {
