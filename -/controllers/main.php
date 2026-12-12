@@ -280,7 +280,7 @@ class Main extends \Controller
                 'source'         => $sourceEnvFullName,
                 'target'         => $targetEnvFullName,
                 'tables'         => $tables,
-                'duration'       => abs($endCarbon->copy()->diffInSeconds($startCarbon)) . ' s',
+                'duration'       => (int)abs($endCarbon->copy()->diffInSeconds($startCarbon)) . ' s',
                 'start_datetime' => $startCarbon->format('d.m.Y H:i:s'),
                 'end_datetime'   => $endCarbon->format('d.m.Y H:i:s'),
             ];
@@ -295,7 +295,7 @@ class Main extends \Controller
     private function wrapDocker($config, $command)
     {
         if (ap($config, 'docker/use')) {
-            $command = 'docker exec -i ' . ap($config, 'app/name') . '_php ' . $command;
+            $command = 'docker exec -i ' . ap($config, 'app/name') . '_' . ap($config, 'env/name') . '_php ' . $command;
         }
 
         return $command;
