@@ -125,7 +125,12 @@ class Main extends \Controller
 
             $sourceDbConfig = ap($this->sourceEnvConfig, 'mysql/connections/' . ($this->data('source_database') ?: 'default'));
 
-            $sourceDumpCommand = 'mysqldump --single-transaction --skip-lock-tables'
+            /*
+             * --skip-ssl: клиент MariaDB 11.4+ включает SSL и проверку сертификата по умолчанию,
+             * а у MySQL/MariaDB в docker самоподписанный сертификат — без этого дамп и импорт
+             * падают с "Certificate verification failure: The certificate is NOT trusted".
+             */
+            $sourceDumpCommand = 'mysqldump --single-transaction --skip-lock-tables --skip-ssl'
                 . ' -h ' . $sourceDbConfig['host']
                 . ' -u ' . $sourceDbConfig['user']
                 . ' -p' . $sourceDbConfig['pass']
@@ -147,8 +152,12 @@ class Main extends \Controller
                 /*
                  * добавил tail +2 из-за ошибки ERROR at line 1: Unknown command "-"
                  * https://habr.com/ru/articles/824490/
+                 *
+                 * test -s — чтобы провал mysqldump не терялся: в пайпе код возврата берётся
+                 * от tail, а не от mysqldump, и пустой дамп иначе выглядит как успех.
                  */
-                $sourceDumpCommand .= ' | tail +2 > /' . path($root, $this->getFilePath());
+                $sourceDumpCommand .= ' | tail +2 > /' . path($root, $this->getFilePath())
+                    . ' && test -s /' . path($root, $this->getFilePath());
             }
 
             // delete dump file
@@ -203,7 +212,7 @@ class Main extends \Controller
 
             $targetDbConfig = ap($this->targetEnvConfig, 'mysql/connections/' . ($this->data('target_database') ?: 'default'));
 
-            $targetImportCommand = 'mysql'
+            $targetImportCommand = 'mysql --skip-ssl'
                 . ' -h ' . $targetDbConfig['host']
                 . ' -u ' . $targetDbConfig['user']
                 . ' -p' . $targetDbConfig['pass']
@@ -246,14 +255,11 @@ class Main extends \Controller
             //
             //
 
-            exec($sourceMdirCommand);
-            $this->log->row($sourceMdirCommand);
+            $this->exec($sourceMdirCommand);
 
-            exec($sourceDumpCommand);
-            $this->log->row($sourceDumpCommand);
+            $this->exec($sourceDumpCommand);
 
-            exec($targetMdirCommand);
-            $this->log->row($targetMdirCommand);
+            $this->exec($targetMdirCommand);
 
             $this->c('\std\filesTransfer~:run', [
                 'source' => $sourceEnvFullName,
@@ -261,14 +267,11 @@ class Main extends \Controller
                 'paths'  => [$this->getFilePath()],
             ]);
 
-            exec($targetImportCommand);
-            $this->log->row($targetImportCommand);
+            $this->exec($targetImportCommand);
 
-            exec($sourceRmDumpFileCommand);
-            $this->log->row($sourceRmDumpFileCommand);
+            $this->exec($sourceRmDumpFileCommand);
 
-            exec($targetRmDumpFileCommand);
-            $this->log->row($targetRmDumpFileCommand);
+            $this->exec($targetRmDumpFileCommand);
 
             //
             //
@@ -290,6 +293,19 @@ class Main extends \Controller
     private function logCommand($label, $command)
     {
         $this->log->row('\51,26; ' . $label . ' \; ' . $command);
+    }
+
+    private function exec($command)
+    {
+        exec($command, $output, $exitCode);
+
+        $this->log->row($command);
+
+        if ($exitCode) {
+            $this->log->row('\1;exit code ' . $exitCode . '\239;' . ($output ? ': ' . implode("\n", $output) : ''));
+        }
+
+        return $exitCode;
     }
 
     private function wrapDocker($config, $command)
